@@ -7,7 +7,7 @@ This enables remote viewing and control of the application from another laptop v
 import cv2
 import numpy as np
 from flask import Flask, render_template, Response, jsonify, request
-from threading import Thread, Lock
+from threading import Thread, Lock, Condition
 import base64
 import time
 from controller import Controller
@@ -19,12 +19,14 @@ app = Flask(__name__)
 controller = None
 cap = None
 current_frame = None
+encoded_frame = None  # Store latest encoded JPEG frame
 frame_lock = Lock()
 is_streaming = False
 stream_thread = None
 camera_available = False
 camera_access_allowed = True  # Flag to indicate if camera access is allowed
 camera_list = []  # List of available cameras
+frame_condition = None  # For signaling new frames to viewers
 
 def detect_cameras():
     """Detect available cameras in the system"""
@@ -91,7 +93,7 @@ def initialize_camera():
 
 def stream_video():
     """Background thread for video streaming"""
-    global current_frame, frame_lock, is_streaming, camera_available
+    global current_frame, encoded_frame, frame_lock, is_streaming, camera_available
     
     while is_streaming:
         if camera_available and cap and cap.isOpened():
@@ -102,28 +104,31 @@ def stream_video():
                 
                 with frame_lock:
                     current_frame = result.copy()
+                    # Encode frame to JPEG once and store it for all viewers
+                    ret, buffer = cv2.imencode('.jpg', result)
+                    if ret:
+                        encoded_frame = buffer.tobytes()
         else:
             # Even without camera, we should still allow the interface to work
             time.sleep(0.03)  # ~30 FPS
 
 def generate_frames():
     """Generate video frames for streaming"""
-    global current_frame, frame_lock
+    global current_frame, encoded_frame, frame_lock
     
     while True:
+        # Get the latest encoded frame
         with frame_lock:
-            if current_frame is not None:
-                # Convert frame to JPEG
-                ret, buffer = cv2.imencode('.jpg', current_frame)
-                if ret:
-                    yield (b'--frame\r\n'
-                           b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+            if encoded_frame is not None:
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n' + encoded_frame + b'\r\n')
             else:
                 # Send a black frame if no data
                 black_frame = np.zeros((480, 640, 3), dtype=np.uint8)
                 ret, buffer = cv2.imencode('.jpg', black_frame)
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+                if ret:
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
 
 @app.route('/video_feed')
 def video_feed():
